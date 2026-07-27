@@ -25,6 +25,7 @@
 //   E. verify-channels — the LIVE walk of npm / self-update manifest / release bundle+sig / explainer / git
 
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -99,6 +100,153 @@ runOrDie('npm test', 'npm', ['test']);
 // C. unit gates — narrative-version (tag/entity aware), claims, etc.
 step('C', 'unit gates (vitest) — narrative version, claims, guards');
 runOrDie('vitest unit', 'npx', ['vitest', 'run', 'tests/unit']);
+
+// Q. THE QE INSTRUMENT SWEEP (2026-07-27). No ADR number is cited here on purpose: ADR-055 is
+// "proactivity that meshes" and this is not that decision. A citation that points at an unrelated
+// ADR is exactly the false-attribution class tests/unit/adr-citation-integrity.test.mjs exists to
+// stop, and the honest form of "no ADR yet" is silence, not a plausible-looking number.
+//
+// THE FAILURE THIS CLOSES. Six working QE instruments — qe:ux, falsify, eval:gate, REQUIRE_BRAIN,
+// CAP_QUESTIONS, proactivity-metrics — existed, were tested, had real exit-code semantics, and were
+// reachable from NOTHING. Each was an npm alias and nothing more; an independent grader traced ~40%
+// of this project's QE deficit to exactly that. An alias is a NAME for an instrument, not a TRIGGER
+// for it: nobody types `npm run falsify` on a schedule, which is the whole reason it was built.
+// scripts/wired-check.mjs CHECK D now refuses to let a seventh one happen.
+//
+// ADVISORY FIRST, BLOCKING SECOND — the design constraint, and it is not timidity. Six unproven
+// gates turned blocking on the same day is a wall of red, and a wall of red trains the maintainer to
+// override; that is documented here as the mechanism of the 5-day CI outage that ended 2026-07-26
+// (ADR-053). So an instrument is promoted to BLOCKING only on a green MEASUREMENT, one at a time.
+// Two were measured green on 2026-07-27 and are blocking from birth, because a green gate costs
+// nothing and protects immediately. The rest run, print their real result IN FULL, and record it.
+//
+// Shape borrowed from gate D+ below, which already does advisory-but-loud correctly, including its
+// "SKIPPED (not a pass)" convention: an instrument that could not honestly run says so and is never
+// counted as evidence of health. Silence is the one outcome forbidden.
+//
+// Placed AFTER the local gates and BEFORE the push/publish block, so a BLOCKING instrument stops a
+// bad build before it can reach origin or npm.
+step('Q', 'QE instruments — six real measurements, printed in full, on every ship');
+const qeVerdicts = [];
+const qeBlocking = [];
+{
+  const { resolveModelCache, modelPresent } = await import('../plugin/test/model-cache.mjs');
+
+  // PRECONDITIONS, evidence-based, using the repo's OWN resolver so we inspect the real door the
+  // MCP child loads from (plugin/mcp/server.mjs:99) — never an adjacent path we happen to know.
+  // A brain-dependent instrument on a machine without a brain is SKIPPED (not a pass), with the
+  // exact fix printed. It is never silently omitted and never counted green.
+  const KB = process.env.RUVNET_BRAIN_KB || path.join(os.homedir(), '.cache', 'ruvnet-brain', 'kb');
+  const modelCache = resolveModelCache();
+  const brainReason = !fs.existsSync(path.join(KB, 'forge-ask-all.mjs'))
+    ? `no brain at ${KB} — run: npx ruvnet-brain`
+    : !modelPresent(modelCache)
+      ? `COLD model cache — Xenova/all-MiniLM-L6-v2 absent at ${modelCache}. Warm it once (~90MB) or export KB_MODEL_CACHE=/path/to/models-cache`
+      : null;
+
+  // Wall-clock budget for a brain-dependent lane. MEASURED 2026-07-27 on the 68-repo corpus: one
+  // forge-ask-all query costs ~154s wall (415s CPU), and plugin/mcp/server.mjs:118 times a worker
+  // request out at 120s — so the battery cannot currently pass, and eval-brain's 120 questions
+  // cannot fit any ship-time budget at all. The budget exists so that fact is REPORTED as an
+  // inconclusive measurement instead of hanging a release for an hour.
+  const BUDGET_S = Number(process.env.QE_BUDGET_S || 900);
+
+  const runInstrument = ({ id, label, mode, cmd, args, env, skip }) => {
+    if (skip) {
+      console.log(`\n  ${c.y('○ ' + id)} ${c.dim('— ' + label)}`);
+      console.log(`    ${c.y('SKIPPED (not a pass)')} ${c.dim('— ' + skip)}`);
+      qeVerdicts.push(`${c.y('○')} ${id.padEnd(22)} SKIPPED (not a pass) — ${skip.split('.')[0]}`);
+      return;
+    }
+    console.log(`\n  ${c.b('· ' + id)} ${c.dim('— ' + label + '  [' + mode + ']')}`);
+    const r = spawnSync(cmd, args, {
+      cwd: ROOT, stdio: 'inherit', timeout: BUDGET_S * 1000,
+      env: { ...process.env, ...(env || {}) },
+    });
+    if (r.signal || r.error?.code === 'ETIMEDOUT') {
+      const v = `INCONCLUSIVE — exceeded the ${BUDGET_S}s budget (killed)`;
+      console.log(`    ${c.y(v)} ${c.dim('— an unfinished measurement is not a pass, and not a failure either')}`);
+      qeVerdicts.push(`${c.y('○')} ${id.padEnd(22)} ${v}`);
+      return;
+    }
+    const ok = !r.error && r.status === 0;
+    const v = ok ? 'PASS' : `FAIL (exit ${r.error ? r.error.message : r.status})`;
+    console.log(`    ${ok ? c.g('PASS') : c.r(v)} ${c.dim('· ' + mode)}`);
+    qeVerdicts.push(`${ok ? c.g('✓') : c.r('✗')} ${id.padEnd(22)} ${v}${mode === 'BLOCKING' ? '' : c.dim('  (advisory — result recorded, not gating yet)')}`);
+    if (!ok && mode === 'BLOCKING') qeBlocking.push(id);
+  };
+
+  // 1. qe:ux — MEASURED GREEN 2026-07-27 (PASS; every probe ran, completion signal present, one
+  //    advisory timing WARN: server-ready 2160ms vs the 2000ms frozen threshold). Deterministic,
+  //    model-free, no API key, no account. Green ⇒ BLOCKING from birth.
+  runInstrument({ id: 'qe:ux', label: 'UX time-to-visible + completion signal', mode: 'BLOCKING', cmd: 'npm', args: ['run', 'qe:ux'] });
+
+  // 2. qe:proactivity — MEASURED GREEN 2026-07-27 (recall 1.00 ≥ 0.80 floor, false-alarm 0 = 0).
+  //    ADR-041's detector-layer harness; its floors are its own, not invented here. Green ⇒ BLOCKING.
+  runInstrument({ id: 'qe:proactivity', label: 'ADR-041 detector recall + false-alarm floors', mode: 'BLOCKING', cmd: 'npm', args: ['run', 'qe:proactivity'] });
+
+  // 3. falsify — MEASURED RED 2026-07-27: 8 of 9 claims proven, 1 UNPROVEN ("Is AgentDB actually
+  //    storing AND recalling?" → semantic search returned NOTHING; recall is dead). A real finding,
+  //    not a broken check. ADVISORY until that is fixed — turning it blocking today would block
+  //    every ship on a defect this change did not introduce.
+  runInstrument({ id: 'falsify', label: 'the adversary — a linter for CLAIMS, not for code', mode: 'ADVISORY', cmd: 'npm', args: ['run', 'falsify'] });
+
+  // 4+5. REQUIRE_BRAIN + CAP_QUESTIONS — ONE run, TWO instruments, so the suite is not paid for
+  //    twice. REQUIRE_BRAIN=1 promotes a skipped capability battery from a loud-but-exit-0 warning
+  //    into a FAILURE (run-tests.mjs:193,227); CAP_QUESTIONS points it at the HELD-OUT set
+  //    (10 questions, ZERO overlap with the tuned 9) so what is measured is generalisation rather
+  //    than the questions the corpus was tuned on.
+  //
+  //    WHY THE SHIP PATH IS THE CHEAPEST HONEST HOME, and it was a real choice: the brain (512MB)
+  //    and a warm model cache both already exist on the maintainer's machine at zero marginal cost,
+  //    and gate B has just proven the rest of the suite. A scheduled GitHub runner would have to
+  //    download and warm both on every run, and — measured above — could not finish inside a
+  //    sensible job anyway. The honest cost of this choice is that it SKIPS on a cold machine, which
+  //    is why the skip is loud, names the missing artifact, and prints the one command that fixes it.
+  //
+  //    MEASURED 2026-07-27 against a warm cache (KB_MODEL_CACHE pointed at a real models-cache),
+  //    tuned set, isolated, nothing else running: 51/60, EXIT 1, 18m08s — the battery RAN and ALL
+  //    NINE questions returned "(no hit)". Two facts are visible behind that, and neither was
+  //    reachable before this instrument was wired:
+  //      · forge-ask emitted `local model "Xenova/bge-base-en-v1.5" failed to load within 60s
+  //        (local cache read)` and took its issue-#29 wipe-and-refetch path;
+  //      · one forge-ask-all query costs ~154s wall / 415s CPU on the 68-repo corpus, while
+  //        plugin/mcp/server.mjs:118 times a worker request out at 120s.
+  //    So "(no hit)" here is a TIMEOUT, not an empty corpus — the same string a real outage prints,
+  //    which is precisely the confusion plugin/test/model-cache.mjs was built to prevent one layer
+  //    down. RED for a real, newly-visible reason ⇒ ADVISORY, and the reason is now on the record.
+  //    (The held-out variant of this same lane was started and NOT allowed to finish — it was killed
+  //    at 7m27s after 3 of 10 questions, all "(no hit)", because its model-cache auto-repair mutates
+  //    a cache shared with another project. Three of ten is not a measurement; it is not reported as
+  //    one. The tuned-set number above is the measured one.)
+  runInstrument({
+    id: 'REQUIRE_BRAIN', label: 'capability battery: a skip becomes a FAILURE', mode: 'ADVISORY',
+    cmd: 'npm', args: ['test'], skip: brainReason,
+    env: { REQUIRE_BRAIN: '1', CAP_QUESTIONS: 'test/capability-questions.heldout.json' },
+  });
+  qeVerdicts.push(brainReason
+    ? `${c.y('○')} ${'CAP_QUESTIONS'.padEnd(22)} SKIPPED (not a pass) — same lane as REQUIRE_BRAIN`
+    : `${c.dim('·')} ${'CAP_QUESTIONS'.padEnd(22)} asked test/capability-questions.heldout.json (held-out, 0 overlap with the tuned set)`);
+
+  // 6. eval:gate — the frozen 120-question held-out set, gated fail-closed on each metric's Wilson
+  //    lower bound against evals/baseline.json. Thresholds are the harness's own; none invented here.
+  //    MEASURED 2026-07-27: INCONCLUSIVE. At ~154s/question the run cannot complete in any ship-time
+  //    budget, and a 6-wide pool produced only subprocess timeouts (the harness reports those as
+  //    infra errors and exits 2 rather than scoring them, correctly). ADVISORY, budget-boxed, and
+  //    the budget overrun is itself the measurement that says this lane belongs on a scheduler.
+  runInstrument({ id: 'eval:gate', label: 'frozen held-out eval, Wilson lower-bound fail-closed', mode: 'ADVISORY', cmd: 'npm', args: ['run', 'eval:gate'], skip: brainReason });
+
+  console.log(`\n  ${c.b('── QE instrument verdicts (the six lines of real state) ──')}\n`);
+  for (const v of qeVerdicts) console.log(`    ${v}`);
+  console.log('');
+
+  if (qeBlocking.length) {
+    console.error(`${c.r('✗ GATE FAILED: blocking QE instrument(s) red: ' + qeBlocking.join(', '))}`);
+    console.error(`${c.r('  These were promoted to blocking on a green measurement. A red one is a regression,')}`);
+    console.error(`${c.r('  not a flaky new gate. Fix it, then re-run. No assumptions past a red gate.')}\n`);
+    process.exit(1);
+  }
+}
 
 // C+. PUSH — only now that A–C are green (publish only). Pushing AFTER the local gates is the fix
 // for the drift that bit on 2026-07-18: a commit was pushed FIRST, then release.mjs's gate B caught a

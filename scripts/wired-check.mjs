@@ -638,6 +638,260 @@ export function lessonTriggerAudit({ repo = REPO, lessonsFile = undefined } = {}
   return { requested: [...requested], checked: live.length, inert };
 }
 
+/**
+ * ── CHECK D — INSTRUMENT WIRING (added 2026-07-27) ──────────────────────────────────────────────
+ *
+ * THE FAILURE THIS EXISTS TO END, and it is the same failure one layer up. Everything above proves
+ * a MODULE has a CALLER and a HOOK has an EVENT. Neither predicate can see an INSTRUMENT: a
+ * measuring device that exists, is tested, has real exit-code semantics — and is reachable only by
+ * a human who remembers to type it. An independent grader traced ~40% of this project's QE deficit
+ * to exactly six of them:
+ *
+ *     qe:ux · falsify · eval:gate · REQUIRE_BRAIN · CAP_QUESTIONS · proactivity-metrics
+ *
+ * Every one passed Check A trivially — `scripts/falsify.mjs` IS referenced in package.json, which
+ * is inside CALLER_ROOTS, so the module check reported it wired and was RIGHT about the question it
+ * asked. An npm alias is a NAME for an instrument, not a TRIGGER for it. Nobody types
+ * `npm run falsify` on a schedule; that is the whole point of building the instrument.
+ *
+ * So the predicate here is deliberately narrower than Check A's: a TRIGGER is a surface that runs
+ * something WITHOUT a human typing it — a GitHub workflow, the ship path (scripts/release.mjs), or
+ * a git hook. package.json is explicitly NOT a trigger surface, which is the entire correction.
+ *
+ * DERIVED DENOMINATOR, never a hand list (the same discipline as shippableModules() above, and the
+ * reason a future orphaned instrument is caught without anyone updating this file):
+ *   • every key of package.json `scripts` — read from the file, not enumerated here;
+ *   • every ALL-CAPS `process.env.X` knob read anywhere on the QE surface (plugin/test/*.mjs,
+ *     scripts/qe/**), found by readdir + regex. That second half is what makes REQUIRE_BRAIN and
+ *     CAP_QUESTIONS visible at all — they are instruments with no npm alias to hide behind.
+ *
+ * An unclassified knob FAILS rather than being ignored, so the next `process.env.SOMETHING` added
+ * to the test harness cannot arrive silently.
+ */
+
+/** Surfaces that run something with NO human typing it. package.json is deliberately absent. */
+const TRIGGER_SURFACES = [
+  { dir: '.github/workflows', exts: ['.yml', '.yaml'] },   // CI + anything scheduled
+  { file: 'scripts/release.mjs' },                          // the ship path
+  { dir: 'scripts/git-hooks', anyFile: true },              // core.hooksPath → pre-push
+];
+
+function triggerSurfaceFiles(repo = REPO) {
+  const out = [];
+  for (const s of TRIGGER_SURFACES) {
+    if (s.file) { const f = path.join(repo, s.file); if (fs.existsSync(f)) out.push(f); continue; }
+    let entries = [];
+    try { entries = fs.readdirSync(path.join(repo, s.dir), { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (!e.isFile()) continue;
+      if (!s.anyFile && !s.exts.includes(path.extname(e.name))) continue;
+      out.push(path.join(repo, s.dir, e.name));
+    }
+  }
+  return out;
+}
+
+/**
+ * The leading invocation of an npm script's command, flags and shell operators dropped:
+ *   `vitest run tests/unit --coverage`  -> `vitest run tests/unit`
+ *   `node scripts/eval-brain.mjs --gate` -> `scripts/eval-brain.mjs`
+ * Needed because ci.yml runs `npx vitest run tests/unit --reporter=dot` — the WORK is triggered
+ * even though the ALIAS is not, and calling that an orphan would be a false positive.
+ */
+export function invocationPhrase(cmd) {
+  // Runner noise that carries no meaning about WHAT is being run. `--yes` is here because it sits
+  // BETWEEN the runner and its target (`npx --yes @scope/tool`), so breaking on the first dash would
+  // throw the target away and yield an empty phrase.
+  const RUNNER = new Set(['npx', 'node', 'exec', '--yes', '-y']);
+  const head = String(cmd).split(/\s+(?:&&|\|\||;|\|)\s+/)[0];
+  const toks = [];
+  for (const t of head.split(/\s+/).filter(Boolean)) {
+    if (RUNNER.has(t)) continue;
+    if (t.startsWith('-')) break;
+    toks.push(t);
+  }
+  return toks.join(' ');
+}
+
+/** Script files an npm command actually executes. */
+const commandTargets = (cmd) => [...new Set(String(cmd).match(/[\w./@-]+\.(?:mjs|js|cjs|sh)\b/g) || [])];
+
+/** ALL-CAPS env knobs read on the QE surface — the instruments with no npm alias to hide behind. */
+const QE_KNOB_ROOTS = [
+  { dir: 'plugin/test', exts: ['.mjs'], recurse: false },
+  { dir: 'scripts/qe', exts: ['.mjs'], recurse: true },
+];
+export function qeEnvKnobs(repo = REPO) {
+  const found = new Map(); // NAME -> Set(file)
+  for (const root of QE_KNOB_ROOTS) {
+    for (const full of walk(path.join(repo, root.dir), root.recurse)) {
+      if (!root.exts.includes(path.extname(full))) continue;
+      let src = ''; try { src = fs.readFileSync(full, 'utf8'); } catch { continue; }
+      const rel = path.relative(repo, full).split(path.sep).join('/');
+      for (const m of stripComments(src, path.extname(full)).matchAll(/process\.env\.([A-Z][A-Z0-9_]{2,})/g)) {
+        if (!found.has(m[1])) found.set(m[1], new Set());
+        found.get(m[1]).add(rel);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * npm scripts that a human runs on purpose — a trigger would be WRONG, not merely missing. Same
+ * honesty bar as STANDALONE above: explicit, printed every run, a TRUE reason required.
+ */
+const INSTRUMENT_STANDALONE = [
+  ['test:all', 'convenience aggregator over three suites that are each already triggered '
+    + 'individually (ci.yml runs test:unit/test:cov/npm test; integration-linux.yml runs the '
+    + 'integration suite; release.mjs gates B and C run npm test + vitest). Triggering it too would '
+    + 'run every suite twice per ship.'],
+  ['eval', 'the ungated table-only mode of the eval harness. The GATED form (eval:gate) is the '
+    + 'instrument and is triggered from release.mjs step Q; running the ungated mode automatically '
+    + 'would print a table with no verdict attached to it.'],
+  ['eval:record', 'writes evals/baseline.json. eval-brain.mjs\'s own header: "a baseline that '
+    + 'silently follows the code is a ratchet with no teeth." Recording MUST stay a deliberate human '
+    + 'act — automating it is the one change that would destroy the gate it feeds.'],
+  // FOUND BY THIS CHECK ON ITS FIRST RUN AGAINST A MAIN IT HAD NEVER SEEN (2026-07-27): claims:fix
+  // landed upstream hours earlier and CHECK D flagged it immediately. That is the gate doing its job
+  // on code its author never wrote, which is the only evidence that matters for a gate.
+  ['claims:fix', 'the WRITER half of the claims gate, and claims-verify.mjs is explicit that it must '
+    + 'stay a human act: "--fix is the ONLY writing path; the gate itself never mutates a surface." '
+    + 'Its READER half (claims:verify) is triggered by ci.yml. Automating the writer would make the '
+    + 'advertised numbers follow the code instead of gating it — identical in kind to eval:record '
+    + 'below, and the same reason that one may never be triggered either.'],
+  ['metaharness:receipts', 'diagnostic printer for the routing ledger (the /savings skill reads it). '
+    + 'It has no verdict and no exit-code semantics — there is nothing for a trigger to gate on.'],
+  ['route:cheap', 'the cheap-routing dispatcher itself — a tool invoked at dispatch time by an agent '
+    + 'or a human, not a check that runs on a schedule.'],
+  ['route:receipt', 'writes a subagent routing receipt at the moment a dispatch happens; it is '
+    + 'called by the dispatch, never by a clock.'],
+  ['metaharness:fix', 'one-shot historical repair (--apply), already exempt as a module above; kept '
+    + 'for the record. Re-running it on a schedule would repair something already repaired.'],
+  ['metaharness:check', 'the read-only half of that same one-shot repair — it answers "did the '
+    + '2026-07-07 memRetrieve fix survive?", a question a human asks, not a per-ship gate.'],
+];
+
+/**
+ * DELIBERATELY HELD — an instrument that SHOULD have a trigger and does not yet, with the bar it
+ * must clear. A separate category from STANDALONE on purpose: filing a real gap under "a human runs
+ * it" is the small lie this whole file exists to stop. Held work is VISIBLE work, printed every run,
+ * and (like module HELD above) does not fail --check.
+ */
+const INSTRUMENT_HELD = {
+  'doc:currency': 'ADR-034 / DDD-0008 document-currency gate. Its OWN header names its home — '
+    + '"--check  exit 1 on a real violation (CI / pre-push)" — and neither ci.yml nor the pre-push '
+    + 'hook invokes it, so the file documents a trigger that does not exist. THE BAR: measure its '
+    + 'actual result on today\'s tree first, then add it to release.mjs step Q in WARN mode like the '
+    + 'six instruments above. Wiring it blind is how six unproven gates become a wall of red.',
+  'status:check': 'ADR-0024 anti-faking gate (no script may ASSERT a terminal success status). Same '
+    + 'shape and same bar as doc:currency: measure, then wire advisory, then promote on a green '
+    + 'measurement. Named here rather than exempted, because "a human runs it" would not be true.',
+  'catalog:refresh': 'refresh-model-catalog.mjs\'s own header says "Run nightly (the anti-rot '
+    + 'mechanism)". VERIFIED LIVE 2026-07-27 that the nightly it refers to does NOT run it: '
+    + 'com.ruvnet.model-refresh is loaded, but its ProgramArguments invoke '
+    + '~/.claude/helpers/refresh-models.cjs — a different script for a different catalog. So the '
+    + 'committed OpenRouter snapshot that ci.yml\'s catalog:verify enforces against is refreshed by '
+    + 'hand only. THE BAR: a real scheduler (in-repo workflow or a plist that names THIS file), not '
+    + 'an exemption claiming an out-of-repo nightly that measurement says is not there.',
+  sbom: 'CycloneDX SBOM generation, documented in SECURITY.md and proposed as a pre-publish step by '
+    + 'docs/research/npm-provenance-plan.md — a plan that is not accepted, so the trigger it '
+    + 'describes does not exist. THE BAR: that plan lands (npm provenance workflow), at which point '
+    + 'the SBOM regenerates in the same job that publishes.',
+};
+
+/**
+ * QE env knobs, classified. `instrument: true` means a trigger surface MUST set it somewhere, or it
+ * is inert by construction — the REQUIRE_BRAIN case exactly. `instrument: false` is configuration:
+ * it has a correct default and setting it is a deployment choice, not a verdict.
+ */
+const ENV_KNOBS = {
+  REQUIRE_BRAIN: { instrument: true, why: 'promotes a SKIPPED capability battery to a FAILURE '
+    + '(run-tests.mjs:193 and :227). Unset, a runner with no brain or a cold model cache prints a '
+    + 'loud warning and exits 0 — which is exactly how "51/51 checks passed" can be true while the '
+    + 'product guarantee was never measured.' },
+  CAP_QUESTIONS: { instrument: true, why: 'selects the battery\'s question set (run-tests.mjs:199). '
+    + 'Unset, the battery only ever asks the 9 TUNED questions; '
+    + 'plugin/test/capability-questions.heldout.json — 10 questions, zero overlap with the tuned set '
+    + '— is the held-out generalisation check and nothing pointed at it.' },
+  RUVNET_BRAIN_KB: { instrument: false, why: 'configuration, not an instrument: it names WHERE the '
+    + 'brain lives and has a correct default (~/.cache/ruvnet-brain/kb). Setting it changes which '
+    + 'corpus is measured, never whether a failure counts.' },
+};
+
+/** CHECK D. See the block comment above for the full reasoning. */
+export function instrumentAudit({
+  repo = REPO,
+  standalone = INSTRUMENT_STANDALONE,
+  held = INSTRUMENT_HELD,
+  knobs = ENV_KNOBS,
+} = {}) {
+  const pkg = readJsonSafe(path.join(repo, 'package.json')) || {};
+  const scripts = pkg.scripts || {};
+  const surfaces = triggerSurfaceFiles(repo).map((f) => ({
+    rel: path.relative(repo, f).split(path.sep).join('/'),
+    src: stripComments(fs.readFileSync(f, 'utf8'), path.extname(f) || '.sh'),
+  }));
+
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const triggersFor = (name, cmd) => {
+    const hits = [];
+    // Shell form (`npm run qe:ux`, how a workflow writes it) OR the args-array form
+    // (`spawnSync('npm', ['run', 'qe:ux'])`, how release.mjs writes it — argv arrays never produce
+    // the literal phrase, which this gate's first run proved by missing its own wiring). The quoted
+    // token must be the WHOLE string between the quotes, so prose still wires nothing.
+    const alias = new RegExp(`npm\\s+(?:run|run-script)\\s+${esc(name)}(?![\\w:-])`);
+    // eslint-disable-next-line no-useless-escape
+    const quoted = new RegExp(`["'\`]${esc(name)}["'\`]`);
+    const bare = name === 'test' ? /npm\s+(?:test|t)(?![\w:-])/ : null;
+    const phrase = invocationPhrase(cmd);
+    for (const { rel, src } of surfaces) {
+      if (alias.test(src) || quoted.test(src) || (bare && bare.test(src))) hits.push(`${rel} (npm run ${name})`);
+      else if (phrase.length >= 4 && src.includes(phrase)) hits.push(`${rel} (${phrase})`);
+      else if (commandTargets(cmd).some((t) => callerPattern(t).test(src))) hits.push(`${rel} (invokes its script)`);
+    }
+    return hits;
+  };
+
+  const direct = new Map();
+  for (const [name, cmd] of Object.entries(scripts)) {
+    const hits = triggersFor(name, cmd);
+    if (hits.length) direct.set(name, hits);
+  }
+  // Fixed point: a TRIGGERED script that itself runs `npm run X` triggers X too.
+  for (let i = 0; i < 10; i++) {
+    let changed = false;
+    for (const from of [...direct.keys()]) {
+      for (const m of String(scripts[from] || '').matchAll(/npm\s+(?:run|run-script)\s+([\w:.-]+)/g)) {
+        if (scripts[m[1]] && !direct.has(m[1])) { direct.set(m[1], [`via npm script "${from}"`]); changed = true; }
+      }
+    }
+    if (!changed) break;
+  }
+
+  const exempt = new Map(standalone);
+  const rows = [];
+  for (const [name, cmd] of Object.entries(scripts)) {
+    if (direct.has(name)) { rows.push({ name, cmd, state: 'triggered', triggers: direct.get(name) }); continue; }
+    if (exempt.has(name)) { rows.push({ name, cmd, state: 'exempt', why: exempt.get(name) }); continue; }
+    if (held[name]) { rows.push({ name, cmd, state: 'held', why: held[name] }); continue; }
+    rows.push({ name, cmd, state: 'orphan' });
+  }
+
+  // Env knobs: SET by a trigger surface (`NAME=` in shell/JS, `NAME:` in a workflow env: block)?
+  const envRows = [];
+  for (const [name, readers] of [...qeEnvKnobs(repo)].sort()) {
+    const setRe = new RegExp(`\\b${esc(name)}\\s*[:=]`);
+    const setBy = surfaces.filter((s) => setRe.test(s.src)).map((s) => s.rel);
+    const k = knobs[name];
+    if (!k) { envRows.push({ name, readers: [...readers], state: 'unclassified' }); continue; }
+    if (!k.instrument) { envRows.push({ name, readers: [...readers], state: 'config', why: k.why }); continue; }
+    envRows.push({ name, readers: [...readers], why: k.why, setBy, state: setBy.length ? 'triggered' : 'orphan' });
+  }
+
+  return { rows, envRows, surfaces: surfaces.map((s) => s.rel), inventory: rows.length };
+}
+
 const invokedDirectly = process.argv[1]
   && path.resolve(process.argv[1]).endsWith(`wired-check${path.extname(process.argv[1])}`);
 
@@ -651,6 +905,12 @@ if (invokedDirectly) {
   const hookUnwired = hookBy('unwired');
 
   const lessonAudit = lessonTriggerAudit();
+
+  const instr = instrumentAudit();
+  const instrBy = (s) => instr.rows.filter((r) => r.state === s);
+  const instrOrphan = instrBy('orphan');
+  const envOrphan = instr.envRows.filter((r) => r.state === 'orphan');
+  const envUnclassified = instr.envRows.filter((r) => r.state === 'unclassified');
 
   if (!argv.includes('--quiet')) {
     console.log(`\n  ${inventory} first-party module(s) in the inventory`);
@@ -713,8 +973,42 @@ if (invokedDirectly) {
       console.log(`  repo, so this never fails --check. Fix by adding the trigger to a case branch in`);
       console.log(`  plugin/scripts/lesson-hooks.sh.\n`);
     }
+
+    // ── CHECK D: INSTRUMENT WIRING ────────────────────────────────────────────────────────────
+    console.log(`\n  ── INSTRUMENT WIRING — package.json scripts + QE env knobs vs the surfaces that `
+      + `run WITHOUT a human typing them ──\n`);
+    console.log(`  trigger surfaces: ${instr.surfaces.join(', ')}`);
+    console.log(`  (package.json is NOT one — an npm alias is a NAME for an instrument, not a trigger)\n`);
+    console.log(`  ${instr.inventory} npm script(s) in the inventory`);
+    console.log(`    ${instrBy('triggered').length} triggered · ${instrBy('exempt').length} exempt · `
+      + `${instrBy('held').length} held · ${instrOrphan.length} ORPHAN\n`);
+
+    for (const o of instrOrphan) console.log(`    ✗ npm run ${o.name}  — "${o.cmd}" — no trigger anywhere`);
+    if (instrOrphan.length) {
+      console.log(`\n  An instrument nothing triggers measures nothing. Wire it to the ship path or a`);
+      console.log(`  workflow, or add it to INSTRUMENT_STANDALONE / INSTRUMENT_HELD WITH A TRUE REASON.\n`);
+    }
+
+    console.log(`  ${instrBy('exempt').length} exempt — a human runs it on purpose, and why:\n`);
+    for (const e of instrBy('exempt')) console.log(`    ○ npm run ${e.name}\n       ${e.why}`);
+
+    console.log(`\n  ${instrBy('held').length} HELD — should be triggered, is not yet, and the bar each must clear:\n`);
+    for (const h of instrBy('held')) console.log(`    ⏸ npm run ${h.name}\n       ${h.why}\n`);
+
+    for (const t of instrBy('triggered')) console.log(`    ✓ npm run ${t.name}\n       via ${t.triggers.join('; ')}`);
+
+    console.log(`\n  ── QE ENV KNOBS — instruments with no npm alias to hide behind ──\n`);
+    for (const e of instr.envRows) {
+      if (e.state === 'triggered') console.log(`    ✓ ${e.name}  — set by ${e.setBy.join(', ')}\n       ${e.why}`);
+      else if (e.state === 'config') console.log(`    ○ ${e.name}  — configuration, not an instrument\n       ${e.why}`);
+      else if (e.state === 'orphan') console.log(`    ✗ ${e.name}  — read by ${e.readers.join(', ')}, SET BY NOTHING\n       ${e.why}`);
+      else console.log(`    ✗ ${e.name}  — UNCLASSIFIED knob read by ${e.readers.join(', ')}; add it to`
+        + ` ENV_KNOBS with a true reason (instrument, or configuration with a correct default)`);
+    }
+    console.log('');
   }
 
-  const bad = unwired.length || dupes.length || hookUnwired.length;
+  const bad = unwired.length || dupes.length || hookUnwired.length
+    || instrOrphan.length || envOrphan.length || envUnclassified.length;
   process.exit(argv.includes('--check') && bad ? 1 : 0);
 }
