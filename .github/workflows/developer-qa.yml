@@ -1,25 +1,64 @@
-name: developer-qa
-# Broad historical units remain available as diagnostics, outside release qualification.
+name: macos-exact-source-qualification
 on:
-  workflow_dispatch: {}
+  push:
+    branches: [qualification/macos-c86]
 permissions:
   contents: read
 jobs:
-  full-unit-diagnostics:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.runner }}
+  source:
+    runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      CANDIDATE_SHA: c86c0ce7bf56e48101bef89229450fad4cc9c499
     steps:
+      - name: Set external report path
+        shell: bash
+        run: printf 'REPORT=%s/macos-source-c86.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
+          ref: c86c0ce7bf56e48101bef89229450fad4cc9c499
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: npm ci --no-audit --no-fund
-      - run: npm run convergence:write
-      - run: npm test
-      - run: node node_modules/vitest/vitest.mjs run tests/unit
+          node-version: '22.23.5'
+      - name: Verify native runtime and exact clean source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = macOS
+          test "$(node --version)" = v22.23.5
+          node --version
+          command -v node
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          node --input-type=module -e 'import fs from "node:fs"; import os from "node:os"; fs.writeFileSync(process.env.REPORT + ".host.json", JSON.stringify({sourceSha:process.env.CANDIDATE_SHA, controlSha:process.env.GITHUB_SHA, node:process.version, executable:process.execPath, platform:process.platform, arch:process.arch, release:os.release(), runnerOS:process.env.RUNNER_OS, runnerEnvironment:process.env.RUNNER_ENVIRONMENT, workflow:process.env.GITHUB_WORKFLOW, runId:process.env.GITHUB_RUN_ID, runAttempt:process.env.GITHUB_RUN_ATTEMPT}, null, 2));'
+      - name: Install original root dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run original macOS source qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          node scripts/release-qualification.mjs --suite source --platform macos --report "$REPORT"
+      - name: Validate native receipt and unchanged checkout
+        shell: bash
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = v22.23.5
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          node --input-type=module -e 'import fs from "node:fs"; import {validateQualificationReceipt} from "./scripts/release-qualification.mjs"; const r=JSON.parse(fs.readFileSync(process.env.REPORT,"utf8")); const tests=validateQualificationReceipt(r,{suite:"source",platform:"macos",sourceSha:process.env.CANDIDATE_SHA}); console.log(JSON.stringify({pass:true,sourceSha:process.env.CANDIDATE_SHA,tests,source:r.source,sourceAfter:r.sourceAfter,sourceStable:r.sourceStable,receiptSha256:r.receiptSha256}));'
+      - name: Preserve native qualification and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-source-c86-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/macos-source-c86.json
+            ${{ runner.temp }}/macos-source-c86.json.host.json
+            ${{ runner.temp }}/macos-source-c86.json.diagnostics/
+          if-no-files-found: error
+          retention-days: 14
