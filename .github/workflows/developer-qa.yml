@@ -33,6 +33,19 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test -z "$(git status --porcelain)"
           node --input-type=module -e 'import fs from "node:fs"; import os from "node:os"; fs.writeFileSync(process.env.REPORT + ".host.json", JSON.stringify({sourceSha:process.env.CANDIDATE_SHA, controlSha:process.env.GITHUB_SHA, node:process.version, executable:process.execPath, platform:process.platform, arch:process.arch, release:os.release(), runnerOS:process.env.RUNNER_OS, runnerEnvironment:process.env.RUNNER_ENVIRONMENT, workflow:process.env.GITHUB_WORKFLOW, runId:process.env.GITHUB_RUN_ID, runAttempt:process.env.GITHUB_RUN_ATTEMPT}, null, 2));'
+      - name: Fetch and verify original upstream release-tag evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-remote --tags https://github.com/stuinfla/ruvnet-brain.git 'refs/tags/v*' > "$REPORT.tags.remote.before.txt"
+          git fetch --no-tags https://github.com/stuinfla/ruvnet-brain.git 'refs/tags/v*:refs/tags/v*'
+          git ls-remote --tags https://github.com/stuinfla/ruvnet-brain.git 'refs/tags/v*' > "$REPORT.tags.remote.after.txt"
+          cmp "$REPORT.tags.remote.before.txt" "$REPORT.tags.remote.after.txt"
+          git for-each-ref --format='%(objectname) %(refname)' refs/tags > "$REPORT.tags.local.txt"
+          node --input-type=module -e 'import fs from "node:fs"; import crypto from "node:crypto"; const p=process.env.REPORT; const rows=fs.readFileSync(p+".tags.remote.after.txt","utf8").split(String.fromCharCode(10)).filter(Boolean).map(s=>s.trim().split(/\s+/)).filter(([,ref])=>/^refs\/tags\/v[0-9]+[.][0-9]+[.][0-9]+$/.test(ref)); const local=new Map(fs.readFileSync(p+".tags.local.txt","utf8").split(String.fromCharCode(10)).filter(Boolean).map(s=>{const [sha,ref]=s.split(" ");return[ref,sha];})); if(rows.length===0||rows.some(([sha,ref])=>local.get(ref)!==sha)||[...local.keys()].filter(ref=>/^refs\/tags\/v[0-9]+[.][0-9]+[.][0-9]+$/.test(ref)).length!==rows.length)throw new Error("Release tag evidence differs"); const text=JSON.stringify(rows.sort((a,b)=>a[1].localeCompare(b[1])));fs.writeFileSync(p+".tags.json",JSON.stringify({upstream:"https://github.com/stuinfla/ruvnet-brain.git",count:rows.length,sha256:crypto.createHash("sha256").update(text).digest("hex"),refs:rows},null,2));'
+          node scripts/codex-hook-wrapper-history.mjs --check
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
       - name: Install original root dependencies
         run: npm ci --no-audit --no-fund
       - name: Run original macOS source qualification
@@ -59,6 +72,7 @@ jobs:
           path: |
             ${{ runner.temp }}/macos-source-c86.json
             ${{ runner.temp }}/macos-source-c86.json.host.json
+            ${{ runner.temp }}/macos-source-c86.json.tags.*
             ${{ runner.temp }}/macos-source-c86.json.diagnostics/
           if-no-files-found: error
           retention-days: 14
